@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# generated run artifacts
+wellbore_profile.csv
+wellbore_profile.png
+output_curve.csv
+output_curve.png
