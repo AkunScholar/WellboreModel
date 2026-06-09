@@ -1,5 +1,2 @@
-iapws>=1.5
 CoolProp>=6.4
-numpy>=1.23
-scipy>=1.9
 matplotlib>=3.5

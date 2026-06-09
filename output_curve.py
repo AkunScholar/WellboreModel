@@ -9,7 +9,7 @@ geothermal "output curve" used to size surface equipment.
 
 import csv
 
-from wellbore_model import BAR, WellGeometry, FeedzoneSet, WellboreModel
+from wellbore_model import WellGeometry, FeedzoneSet, WellboreModel
 
 PI_ASSUMED = 0.5      # (kg/s)/bar  [assumed - not in the example input]
 
@@ -29,11 +29,11 @@ for i in range(1, 40):
     if Pwf <= 0.05 * Pres:
         break
     r = model.integrate(Pwf)
-    drawdown = (Pres - Pwf) / BAR
-    rows.append((Pwf / BAR, drawdown, r.mdot, r.WHP / BAR,
-                 r.WHT - 273.15, r.died))
-    print(f"{Pwf / BAR:10.3f} {drawdown:14.3f} {r.mdot:11.3f} "
-          f"{r.WHP / BAR:10.3f} {r.WHT - 273.15:10.2f} {str(r.died):>6}")
+    drawdown = Pres - Pwf
+    rows.append((Pwf, drawdown, r.mdot, r.WHP,
+                 r.WHT, r.died))
+    print(f"{Pwf:10.3f} {drawdown:14.3f} {r.mdot:11.3f} "
+          f"{r.WHP:10.3f} {r.WHT:10.2f} {str(r.died):>6}")
 
 with open("output_curve.csv", "w", newline="") as fh:
     w = csv.writer(fh)
@@ -55,7 +55,7 @@ try:
     ax.set_xlabel("Produced mass rate [kg/s]")
     ax.set_ylabel("Wellhead pressure [bara]")
     ax.set_title("Output (deliverability) curve - Well-2122\n"
-                 f"PI = {PI_ASSUMED} (kg/s)/bar, Pres = {Pres / BAR:.0f} bara")
+                 f"PI = {PI_ASSUMED} (kg/s)/bar, Pres = {Pres:.0f} bara")
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
     fig.savefig("output_curve.png", dpi=120)

@@ -29,7 +29,7 @@ assumptions.  Change ``PI_ASSUMED`` and ``WHP_TARGET`` to match real data.
 import csv
 
 from wellbore_model import (
-    BAR, WellGeometry, FeedzoneSet, WellboreModel,
+    WellGeometry, FeedzoneSet, WellboreModel,
 )
 
 # --- assumptions (not present in the example input) -------------------------
@@ -53,8 +53,8 @@ print("STEADY-STATE WELLBORE MODEL  -  well", geom.name)
 print("=" * 70)
 print(f"Cellar elevation        : {geom.cellar_elev:.1f} m")
 print(f"Deepest feedzone elev.  : {model.fz_deep.elevation:.1f} m")
-print(f"Reservoir pressure      : {model.fz_deep.pressure / BAR:.3f} bara")
-print(f"Feedzone enthalpy (h_g) : {model.fz_deep.enthalpy / 1e3:.1f} kJ/kg "
+print(f"Reservoir pressure      : {model.fz_deep.pressure:.3f} bara")
+print(f"Feedzone enthalpy (h_g) : {model.fz_deep.enthalpy:.1f} kJ/kg "
       f"(saturated steam at Pres)")
 print(f"Productivity index (PI) : {PI_ASSUMED:.3f} (kg/s)/bar   [assumed]")
 print(f"Target WHP              : {WHP_TARGET:.3f} bara          [assumed]")
@@ -63,17 +63,17 @@ print(f"Well discretised into   : {len(model.subsegs)} sub-segments "
 print("-" * 70)
 
 # --- solve: iterate Pwf until the integrated WHP matches the target ---------
-result = model.solve_for_WHP(WHP_TARGET * BAR)
+result = model.solve_for_WHP(WHP_TARGET)
 
 print("RESULTS")
 print(f"  Converged             : {result.converged}")
-print(f"  Flowing BHP (Pwf)     : {result.Pwf / BAR:.4f} bara")
+print(f"  Flowing BHP (Pwf)     : {result.Pwf:.4f} bara")
 print(f"  Drawdown (Pres-Pwf)   : "
-      f"{(model.fz_deep.pressure - result.Pwf) / BAR:.4f} bar")
+      f"{model.fz_deep.pressure - result.Pwf:.4f} bar")
 print(f"  Produced mass rate    : {result.mdot:.4f} kg/s")
-print(f"  Wellhead pressure     : {result.WHP / BAR:.4f} bara "
+print(f"  Wellhead pressure     : {result.WHP:.4f} bara "
       f"(target {WHP_TARGET:.3f})")
-print(f"  Wellhead temperature  : {result.WHT - 273.15:.2f} degC")
+print(f"  Wellhead temperature  : {result.WHT:.2f} degC")
 print("-" * 70)
 
 # --- print a condensed profile ----------------------------------------------
@@ -83,8 +83,8 @@ prof = result.profile
 step = max(1, len(prof) // 25)
 for i, p in enumerate(prof):
     if i % step == 0 or i == len(prof) - 1:
-        print(f"{p.md:8.1f} {p.elevation:9.1f} {p.P / BAR:9.3f} "
-              f"{p.T - 273.15:9.2f} {p.h / 1e3:9.1f} {p.x:7.4f} "
+        print(f"{p.md:8.1f} {p.elevation:9.1f} {p.P:9.3f} "
+              f"{p.T:9.2f} {p.h:9.1f} {p.x:7.4f} "
               f"{p.rho:8.3f} {p.v:8.2f}")
 
 # --- write full profile to CSV ----------------------------------------------
@@ -93,8 +93,8 @@ with open("wellbore_profile.csv", "w", newline="") as fh:
     w.writerow(["MD_m", "elevation_m", "P_bara", "T_degC", "h_kJ_kg",
                 "quality", "rho_kg_m3", "v_m_s", "mdot_kg_s"])
     for p in prof:
-        w.writerow([f"{p.md:.3f}", f"{p.elevation:.3f}", f"{p.P / BAR:.5f}",
-                    f"{p.T - 273.15:.4f}", f"{p.h / 1e3:.4f}", f"{p.x:.5f}",
+        w.writerow([f"{p.md:.3f}", f"{p.elevation:.3f}", f"{p.P:.5f}",
+                    f"{p.T:.4f}", f"{p.h:.4f}", f"{p.x:.5f}",
                     f"{p.rho:.5f}", f"{p.v:.5f}", f"{p.mdot:.5f}"])
 print("-" * 70)
 print("Full profile written to wellbore_profile.csv")
@@ -106,8 +106,8 @@ try:
     import matplotlib.pyplot as plt
 
     elev = [p.elevation for p in prof]
-    P_bar = [p.P / BAR for p in prof]
-    T_c = [p.T - 273.15 for p in prof]
+    P_bar = [p.P for p in prof]
+    T_c = [p.T for p in prof]
 
     fig, ax1 = plt.subplots(figsize=(7, 8))
     ax1.plot(P_bar, elev, "b-", label="Pressure")
@@ -126,7 +126,7 @@ try:
              va="bottom")
     plt.title(f"Wellbore profile - {geom.name}\n"
               f"mdot = {result.mdot:.2f} kg/s, "
-              f"WHP = {result.WHP / BAR:.2f} bara")
+              f"WHP = {result.WHP:.2f} bara")
     fig.tight_layout()
     fig.savefig("wellbore_profile.png", dpi=120)
     print("Profile plot written to wellbore_profile.png")
