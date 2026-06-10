@@ -60,6 +60,27 @@ explicit feedzone enthalpy). Any shallower feedzones add their mass and mix
 their enthalpy in as their depth is crossed; the discretiser forces each
 feedzone onto a sub-segment boundary so no node straddles a mixing point.
 
+A feedzone can be defined either by a **linear `PI`** [(kg/s)/bar] *or* by an
+**intrinsic `PI″` (PI-prime)** — the mobility/energy-correction-stripped index
+used in some reservoir workbooks. `PI″` is converted to an effective linear
+`PI` at the *flowing* wellbore conditions (`pi_converter.py`, a CoolProp port
+of the "PI to PI Prime" steam-table calc), so the effective `PI` then varies
+with drawdown. `PI″` is accepted in **English** units
+`(kph·ft³·cp)/(lb·psia)` or a metric **`m3`** unit (= English × `1.14084e-9`).
+
+```python
+Feedzone(elevation=750, pressure=22, enthalpy=2820, PI=1.0)              # linear PI
+Feedzone(elevation=750, pressure=22, enthalpy=2820,
+         PI_prime=2.0e-3, PI_prime_unit="english")                      # intrinsic PI″
+```
+
+### Robustness
+
+If an aggressive input (e.g. a very high `PI` forcing a near-choked, supersonic
+flow through a small bore) drives the state outside the IF97 steam-table
+envelope, the integrator flags that branch as a **dead well** (it cannot deliver
+that rate) instead of crashing, and the WHP solver keeps bracketing normally.
+
 ### 4. Fluid properties
 
 Water / steam properties come from the **IAPWS-IF97** formulation, evaluated
@@ -112,7 +133,9 @@ n_fz  [elevation  pressure_bara  (PI_kg_s_bar)] * n_fz
 `PI` is optional in the row. The supplied example provides **neither the
 productivity index nor a target WHP**, so both are passed in the run scripts as
 clearly-labelled assumptions (`PI_ASSUMED`, `WHP_TARGET`) — edit them to match
-real data.
+real data. In `run_well.py` a `PI_INPUT_MODE` switch (`"PI"` or `"PI_prime"`,
+with `PI_PRIME_UNIT` = `"english"`/`"m3"`) selects how each feedzone's
+deliverability value is interpreted.
 
 ---
 
