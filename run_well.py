@@ -67,9 +67,9 @@ print(f"[{_ts()}]  Run started")
 # Well geometry
 # ---------------------------------------------------------------------------
 geom_row = [
-    1884.04004, 2,
-    1200, 0.32, 0, 0.0,
-    400,  0.22, 0,  0.0,
+    1884, 2,
+    1200, 0.22, 15, 0.0,
+    400,  0.22, 30,  0.0,
 ]
 geom = WellGeometry.from_row(WELL_NAME, geom_row)
 
@@ -78,7 +78,7 @@ geom = WellGeometry.from_row(WELL_NAME, geom_row)
 # DDType=1 -> linear PI model (standard)
 # ---------------------------------------------------------------------------
 fz_data = [
-    (750, 22, 2850, 1, 5),
+    (750, 22, 2820, 1, 1),
 ]
 fzset = FeedzoneSet(
     name=WELL_NAME,

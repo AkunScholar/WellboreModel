@@ -381,11 +381,16 @@ class WellboreModel:
             for k in range(len(boundaries) - 1):
                 i_top = boundaries[k]
                 i_bot = boundaries[k + 1]
-                vspan = i_top - i_bot
+                vspan = i_top - i_bot           # vertical span of interval [m]
                 if vspan <= 0:
                     continue
-                n_sub = max(1, int(math.ceil(vspan / (self.dz_target * cos_t))))
-                dvert = vspan / n_sub
+                # Discretise along the borehole (measured depth): split into
+                # n_sub steps of ~dz_target MEASURED length.  Each step's
+                # vertical drop is dvert = md_step * cos(theta), which is what
+                # the gravity gradient rho*g*cos(theta) integrates over.
+                md_span = vspan / cos_t         # measured length of interval [m]
+                n_sub   = max(1, int(math.ceil(md_span / self.dz_target)))
+                dvert   = vspan / n_sub         # vertical height of each MD step
                 for i in range(n_sub):
                     e_top = i_top - i * dvert
                     e_bot = i_top - (i + 1) * dvert
@@ -414,6 +419,9 @@ class WellboreModel:
         f = self._friction_fn(Re, roughness / dia)
         cos_t = math.cos(math.radians(angle_deg))
 
+        # Gradients are per unit MEASURED length (dP/dL_MD).  The cos(theta)
+        # on gravity makes it act over the vertical drop only; friction has no
+        # cos and so acts over the full measured length.
         grad_grav = state.rho * (G / GC) * cos_t
         grad_fric = f * state.rho * v ** 2 / (2.0 * GC * dia)
         return (grad_grav + grad_fric) / BAR, v, f  # Pa/m -> bara/m
