@@ -60,6 +60,15 @@ WHP_TARGET       = 16  # target wellhead pressure [bara]
 FRICTION_MODEL   = "colebrook"   # "colebrook" or "blasius"
 RUN_OUTPUT_CURVE = False # set False to skip the deliverability curve sweep
 
+# --- PI input option --------------------------------------------------------
+# How the 5th column of each fz_data row is interpreted:
+#   "PI"        -> linear productivity index, directly in (kg/s)/bar
+#   "PI_prime"  -> intrinsic PI" (converted to a linear PI at the flowing
+#                  pressure via pi_converter; effective PI then varies w/ drawdown)
+PI_INPUT_MODE = "PI_prime"            # "PI" or "PI_prime"
+PI_PRIME_UNIT = "m3"       # only for "PI_prime": "english" (kph.cuft.cp)/(lb.psia)
+                                #                      or "m3"  (= english * 1.14084e-9)
+
 T_RUN_START = time.time()
 print(f"[{_ts()}]  Run started")
 
@@ -74,18 +83,27 @@ geom_row = [
 geom = WellGeometry.from_row(WELL_NAME, geom_row)
 
 # ---------------------------------------------------------------------------
-# Feedzones  (elevation, pressure[bara], enthalpy[kJ/kg], DDType, PI[kg/s/bar])
+# Feedzones  (elevation, pressure[bara], enthalpy[kJ/kg], DDType, PI_or_PIprime)
 # DDType=1 -> linear PI model (standard)
+# The 5th column is read as PI or PI" per PI_INPUT_MODE above.
 # ---------------------------------------------------------------------------
 fz_data = [
-    (750, 22, 2820, 1, 1),
+    (750, 22, 2820, 1, 4.8901E-11),
 ]
+
+
+def _make_feedzone(elev, pres, h, value):
+    """Build a Feedzone honouring the PI_INPUT_MODE switch."""
+    if PI_INPUT_MODE == "PI_prime":
+        return Feedzone(elevation=elev, pressure=pres, enthalpy=h,
+                        PI_prime=value, PI_prime_unit=PI_PRIME_UNIT)
+    return Feedzone(elevation=elev, pressure=pres, enthalpy=h, PI=value)
+
+
 fzset = FeedzoneSet(
     name=WELL_NAME,
-    feedzones=[
-        Feedzone(elevation=elev, pressure=pres, enthalpy=h, PI=pi)
-        for elev, pres, h, _ddtype, pi in fz_data
-    ],
+    feedzones=[_make_feedzone(elev, pres, h, val)
+               for elev, pres, h, _ddtype, val in fz_data],
 )
 
 # ---------------------------------------------------------------------------
@@ -96,7 +114,9 @@ _t = time.time()
 model    = WellboreModel(geom, fzset, dz_target=3.0, friction_model=FRICTION_MODEL)
 print(f"done  ({time.time() - _t:.3f}s)")
 Pres     = model.fz_deep.pressure
-total_PI = sum(fz.PI for fz in fzset.feedzones)
+# effective_PI(Pres) returns the linear PI directly in "PI" mode, or the
+# PI"-derived effective linear PI (at reservoir pressure) in "PI_prime" mode.
+total_PI = sum(fz.effective_PI(Pres) for fz in fzset.feedzones)
 
 # ---------------------------------------------------------------------------
 # Print well summary
@@ -114,7 +134,10 @@ print(f"Number of feedzones       : {len(fzset.feedzones)}")
 print(f"Deepest feedzone elev.    : {model.fz_deep.elevation:.3f} m")
 print(f"Reservoir pressure (deep) : {Pres:.4f} bara")
 print(f"Deepest FZ enthalpy       : {model.fz_deep.enthalpy:.1f} kJ/kg")
-print(f"Total PI (all feedzones)  : {total_PI:.5f} (kg/s)/bar")
+print(f"PI input mode             : {PI_INPUT_MODE}"
+      + (f" (PI\" unit: {PI_PRIME_UNIT})" if PI_INPUT_MODE == "PI_prime" else ""))
+print(f"Total PI (all feedzones)  : {total_PI:.5f} (kg/s)/bar"
+      + (" [effective @ Pres]" if PI_INPUT_MODE == "PI_prime" else ""))
 print(f"Target WHP                : {WHP_TARGET:.3f} bara")
 print(f"Friction model            : {FRICTION_MODEL}")
 print(f"Well discretised into     : {len(model.subsegs)} sub-segments (~3 m each)")
@@ -123,7 +146,8 @@ print("-" * 70)
 # Feedzone table
 print(f"{'Elev[m]':>9} {'Pres[bara]':>11} {'h[kJ/kg]':>10} {'PI[kg/s/bar]':>13}")
 for fz in sorted(fzset.feedzones, key=lambda f: -f.elevation):
-    print(f"{fz.elevation:9.1f} {fz.pressure:11.7f} {fz.enthalpy:10.1f} {fz.PI:13.8f}")
+    print(f"{fz.elevation:9.1f} {fz.pressure:11.7f} {fz.enthalpy:10.1f} "
+          f"{fz.effective_PI(Pres):13.8f}")
 print("-" * 70)
 
 # ---------------------------------------------------------------------------
@@ -339,7 +363,7 @@ try:
         ax_s.annotate(
             f"FZ  {fz_e:.0f} m\n"
             f"{fz.pressure:.3f} bara\n"
-            f"PI = {fz.PI:.3f}",
+            f"PI = {fz.effective_PI(Pres):.3f}",
             xy=(-hw_fz, fz_e),
             xytext=(-HALF - 0.60, lbl_ys[j]),
             fontsize=6.5, ha="right", va="center", color="darkred",

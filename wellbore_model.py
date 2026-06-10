@@ -51,6 +51,8 @@ from typing import List, Optional, Tuple
 import CoolProp.CoolProp as CP
 from CoolProp.CoolProp import AbstractState
 
+import pi_converter
+
 # ----------------------------------------------------------------------------
 # Physical constants (SI)
 # ----------------------------------------------------------------------------
@@ -139,8 +141,30 @@ class WellGeometry:
 class Feedzone:
     elevation: float     # feedzone elevation       [m]
     pressure: float      # reservoir pressure        [bara]
-    PI: float            # productivity index        [(kg/s)/bar]
+    PI: Optional[float] = None         # linear productivity index [(kg/s)/bar]
     enthalpy: Optional[float] = None   # produced fluid enthalpy [kJ/kg]
+    PI_prime: Optional[float] = None   # intrinsic PI" (see PI_prime_unit)
+    PI_prime_unit: str = "english"     # "english" (kph.cuft.cp)/(lb.psia) or "m3"
+
+    def __post_init__(self):
+        if self.PI is None and self.PI_prime is None:
+            raise ValueError(
+                "Feedzone needs either PI [(kg/s)/bar] or PI_prime (PI\").")
+
+    def effective_PI(self, P_flowing: float) -> float:
+        """Linear PI [(kg/s)/bar] at the current flowing pressure [bara].
+
+        A directly-supplied ``PI`` is returned unchanged.  A ``PI_prime`` (the
+        Excel "PI\"") is converted to a linear PI at the flowing wellbore
+        conditions via :mod:`pi_converter`; because the mobility blend depends
+        on the flowing pressure, the effective PI then varies with drawdown.
+        """
+        if self.PI is not None:
+            return self.PI
+        h = (self.enthalpy if self.enthalpy is not None
+             else saturated_steam_enthalpy(self.pressure))
+        return pi_converter.effective_pi_si(self.pressure, h, P_flowing,
+                                            self.PI_prime, self.PI_prime_unit)
 
 
 @dataclass
@@ -195,6 +219,17 @@ class FluidState:
     mu: float       # dyn. viscosity [Pa.s]
 
 
+class FluidStateOutOfRange(ValueError):
+    """Raised when (P, h) falls outside the IF97 formulation's valid envelope.
+
+    This is not a normal operating state — it only arises in the unphysical,
+    near-choked transients the solver probes at extreme drawdown (very high PI
+    / large mdot through a small bore, where the kinetic-energy term drives the
+    enthalpy beyond the steam-table limits).  ``integrate`` catches it and
+    flags the well as 'died' rather than letting the run crash.
+    """
+
+
 def fluid_state(P: float, h: float) -> FluidState:
     """Thermodynamic + transport state from pressure [bara] and enthalpy [kJ/kg].
 
@@ -202,26 +237,34 @@ def fluid_state(P: float, h: float) -> FluidState:
     Viscosity is undefined inside the two-phase dome, so it is reconstructed from
     saturated-phase values using the McAdams mass-weighted correlation.
     Saturated-phase viscosities are looked up via _sat_visc(), which is LRU-cached.
+
+    Raises ``FluidStateOutOfRange`` (a ValueError) if the state lies outside the
+    IF97 envelope, so callers can treat it as a flow that cannot be represented.
     """
     P_Pa  = max(P, P_FLOOR) * 1.0e5   # bara → Pa
     h_Jkg = h * 1.0e3                  # kJ/kg → J/kg
 
-    _AS.update(CP.HmassP_INPUTS, h_Jkg, P_Pa)
-    T     = _AS.T() - 273.15
-    rho   = _AS.rhomass()
-    phase = _AS.phase()
+    try:
+        _AS.update(CP.HmassP_INPUTS, h_Jkg, P_Pa)
+        T     = _AS.T() - 273.15
+        rho   = _AS.rhomass()
+        phase = _AS.phase()
 
-    if phase == CP.iphase_twophase:
-        x_val  = float(_AS.Q())
-        P_Pa_r = int(round(P_Pa))      # stable int cache key (~1 Pa resolution)
-        mu_f, mu_g = _sat_visc(P_Pa_r)
-        mu = 1.0 / (x_val / mu_g + (1.0 - x_val) / mu_f)
-    elif phase in (CP.iphase_gas, CP.iphase_supercritical_gas):
-        x_val = 1.0
-        mu    = _AS.viscosity()
-    else:                              # liquid, supercritical liquid, supercritical
-        x_val = 0.0
-        mu    = _AS.viscosity()
+        if phase == CP.iphase_twophase:
+            x_val  = float(_AS.Q())
+            P_Pa_r = int(round(P_Pa))  # stable int cache key (~1 Pa resolution)
+            mu_f, mu_g = _sat_visc(P_Pa_r)
+            mu = 1.0 / (x_val / mu_g + (1.0 - x_val) / mu_f)
+        elif phase in (CP.iphase_gas, CP.iphase_supercritical_gas):
+            x_val = 1.0
+            mu    = _AS.viscosity()
+        else:                          # liquid, supercritical liquid, supercritical
+            x_val = 0.0
+            mu    = _AS.viscosity()
+    except ValueError as exc:
+        raise FluidStateOutOfRange(
+            f"IF97 state undefined at P={P:.4g} bara, h={h:.4g} kJ/kg"
+        ) from exc
 
     return FluidState(P=P, h=h, T=T, rho=rho, x=x_val, mu=mu)
 
@@ -440,7 +483,8 @@ class WellboreModel:
         res = WellboreResult(Pwf=Pwf)
 
         # Mass produced by the deepest feedzone.
-        mdot = max(self.fz_deep.PI * (self.fz_deep.pressure - Pwf), 0.0)
+        mdot = max(self.fz_deep.effective_PI(Pwf)
+                   * (self.fz_deep.pressure - Pwf), 0.0)
         h = self.fz_deep.enthalpy
 
         # Shallower feedzones, keyed by elevation for inflow mixing.
@@ -464,82 +508,101 @@ class WellboreModel:
                 v=mdot / (st_lo.rho * area0), mdot=mdot))
 
         n_segs = len(self.subsegs)
-        for k, sub in enumerate(self.subsegs):
-            dvert = sub["e_top"] - sub["e_bot"]
-            dL    = dvert / sub["cos_t"]
-            area  = math.pi * sub["dia"] ** 2 / 4.0
-            mass_flux = mdot / area   # G = ρv = mdot/A  [kg/(m²·s)], constant between feedzones
+        # Pre-bound so the FluidStateOutOfRange handler always has a valid
+        # node to report, even if the first sub-segment is the one that fails.
+        elev = self.fz_deep.elevation
+        area = math.pi * self.subsegs[0]["dia"] ** 2 / 4.0
+        try:
+            for k, sub in enumerate(self.subsegs):
+                dvert = sub["e_top"] - sub["e_bot"]
+                dL    = dvert / sub["cos_t"]
+                area  = math.pi * sub["dia"] ** 2 / 4.0
+                mass_flux = mdot / area   # G = ρv = mdot/A  [kg/(m²·s)], constant between feedzones
 
-            # Predictor step — captures v_lo for KE correction.
-            grad_lo, v_lo, _ = self._gradient(st_lo, mdot, sub["dia"],
-                                              sub["ang"], sub["rough"])
-            P_pred = P - grad_lo * dL
+                # Predictor step — captures v_lo for KE correction.
+                grad_lo, v_lo, _ = self._gradient(st_lo, mdot, sub["dia"],
+                                                  sub["ang"], sub["rough"])
+                P_pred = P - grad_lo * dL
 
-            # Energy equation: gravity term, then KE correction using predicted
-            # upper-node density.  Full form: h_up = h_lo - g·Δz - (v_up²-v_lo²)/2
-            h_up  = h - G * dvert / (J * 1.0e3)          # gravity term [kJ/kg]
-            st_up = fluid_state(max(P_pred, P_FLOOR), h_up)
-            v_up  = mdot / (st_up.rho * area)
-            # KE correction skipped when P_pred hits the floor: density is
-            # floor-limited there and v_up becomes unrealistically large.
-            if P_pred > P_FLOOR:
-                h_up -= (v_up ** 2 - v_lo ** 2) / (2.0 * 1.0e3)  # KE [kJ/kg]
-                st_up = fluid_state(P_pred, h_up)   # recompute with corrected h
+                # Energy equation: gravity term, then KE correction using predicted
+                # upper-node density.  Full form: h_up = h_lo - g·Δz - (v_up²-v_lo²)/2
+                h_up  = h - G * dvert / (J * 1.0e3)          # gravity term [kJ/kg]
+                st_up = fluid_state(max(P_pred, P_FLOOR), h_up)
+                v_up  = mdot / (st_up.rho * area)
+                # KE correction skipped when P_pred hits the floor: density is
+                # floor-limited there and v_up becomes unrealistically large.
+                if P_pred > P_FLOOR:
+                    h_up -= (v_up ** 2 - v_lo ** 2) / (2.0 * 1.0e3)  # KE [kJ/kg]
+                    st_up = fluid_state(P_pred, h_up)   # recompute with corrected h
 
-            # Corrector gradient.
-            grad_up, _, _ = self._gradient(st_up, mdot, sub["dia"],
-                                           sub["ang"], sub["rough"])
-            grad = 0.5 * (grad_lo + grad_up)
+                # Corrector gradient.
+                grad_up, _, _ = self._gradient(st_up, mdot, sub["dia"],
+                                               sub["ang"], sub["rough"])
+                grad = 0.5 * (grad_lo + grad_up)
 
-            # Acceleration pressure drop: G²·Δ(1/ρ) [Pa → bara]
-            # Derived from ∫d(ρv²) = G²·(1/ρ_up − 1/ρ_lo); positive = pressure loss.
-            acc = mass_flux ** 2 * (1.0 / st_up.rho - 1.0 / st_lo.rho) / BAR
+                # Acceleration pressure drop: G²·Δ(1/ρ) [Pa → bara]
+                # Derived from ∫d(ρv²) = G²·(1/ρ_up − 1/ρ_lo); positive = pressure loss.
+                acc = mass_flux ** 2 * (1.0 / st_up.rho - 1.0 / st_lo.rho) / BAR
 
-            P   = P - grad * dL - acc
-            h   = h_up
-            md -= dL                 # MD decreases going up
-            elev = sub["e_top"]
+                P   = P - grad * dL - acc
+                h   = h_up
+                md -= dL                 # MD decreases going up
+                elev = sub["e_top"]
 
-            # The well "dies" if friction + gravity exhaust the pressure.
-            if P <= P_FLOOR:
-                P = P_FLOOR
-                res.died = True
-                st_lo = fluid_state(P, h)
+                # The well "dies" if friction + gravity exhaust the pressure.
+                if P <= P_FLOOR:
+                    P = P_FLOOR
+                    res.died = True
+                    st_lo = fluid_state(P, h)
+                    if _build_profile:
+                        res.profile.append(ProfilePoint(
+                            md=md, elevation=elev, P=P, T=st_lo.T, h=h,
+                            x=st_lo.x, rho=st_lo.rho,
+                            v=mdot / (st_lo.rho * area), mdot=mdot))
+                    break
+
+                # Mix in any feedzone located at (or just crossed at) this node.
+                for fz in shallow:
+                    if (sub["e_bot"] <= fz.elevation <= sub["e_top"]
+                            and not getattr(fz, "_mixed", False)):
+                        q = max(fz.effective_PI(P) * (fz.pressure - P), 0.0)
+                        h_fz = (fz.enthalpy if fz.enthalpy is not None
+                                else saturated_steam_enthalpy(fz.pressure))
+                        if mdot + q > 0:
+                            h = (mdot * h + q * h_fz) / (mdot + q)
+                        mdot += q
+                        fz._mixed = True
+
+                # Carry st_lo forward — avoids recomputing at the start of the
+                # next sub-segment (same P and h, so the result would be identical).
+                st_lo = fluid_state(max(P, P_FLOOR), h)
+
+                # Diameter-change enthalpy correction: when the next sub-segment
+                # has a different pipe ID, KE converts to/from enthalpy at the
+                # area change.  Full energy balance: h + v²/2 = const.
+                # Expansion (going up into wider pipe): v decreases → h increases.
+                # Contraction: v increases → h decreases.
+                if k + 1 < n_segs and self.subsegs[k + 1]["dia"] != sub["dia"]:
+                    area_next = math.pi * self.subsegs[k + 1]["dia"] ** 2 / 4.0
+                    v_cur  = mdot / (st_lo.rho * area)
+                    v_next = mdot / (st_lo.rho * area_next)
+                    h     += (v_cur ** 2 - v_next ** 2) / (2.0 * 1.0e3)  # [kJ/kg]
+                    st_lo  = fluid_state(max(P, P_FLOOR), h)
+
                 if _build_profile:
                     res.profile.append(ProfilePoint(
                         md=md, elevation=elev, P=P, T=st_lo.T, h=h,
                         x=st_lo.x, rho=st_lo.rho,
                         v=mdot / (st_lo.rho * area), mdot=mdot))
-                break
-
-            # Mix in any feedzone located at (or just crossed at) this node.
-            for fz in shallow:
-                if (sub["e_bot"] <= fz.elevation <= sub["e_top"]
-                        and not getattr(fz, "_mixed", False)):
-                    q = max(fz.PI * (fz.pressure - P), 0.0)
-                    h_fz = (fz.enthalpy if fz.enthalpy is not None
-                            else saturated_steam_enthalpy(fz.pressure))
-                    if mdot + q > 0:
-                        h = (mdot * h + q * h_fz) / (mdot + q)
-                    mdot += q
-                    fz._mixed = True
-
-            # Carry st_lo forward — avoids recomputing at the start of the
-            # next sub-segment (same P and h, so the result would be identical).
-            st_lo = fluid_state(max(P, P_FLOOR), h)
-
-            # Diameter-change enthalpy correction: when the next sub-segment
-            # has a different pipe ID, KE converts to/from enthalpy at the
-            # area change.  Full energy balance: h + v²/2 = const.
-            # Expansion (going up into wider pipe): v decreases → h increases.
-            # Contraction: v increases → h decreases.
-            if k + 1 < n_segs and self.subsegs[k + 1]["dia"] != sub["dia"]:
-                area_next = math.pi * self.subsegs[k + 1]["dia"] ** 2 / 4.0
-                v_cur  = mdot / (st_lo.rho * area)
-                v_next = mdot / (st_lo.rho * area_next)
-                h     += (v_cur ** 2 - v_next ** 2) / (2.0 * 1.0e3)  # [kJ/kg]
-                st_lo  = fluid_state(max(P, P_FLOOR), h)
-
+        except FluidStateOutOfRange:
+            # The flow entered a regime the steam tables can't represent
+            # (near-choked: enormous velocity at very high mdot).  Such a well
+            # cannot physically deliver this rate, so treat it as dead at the
+            # last valid node — this hands the solver a finite, low WHP and it
+            # keeps bracketing instead of crashing.  st_lo holds the last good
+            # state; P/h/mdot are from the last completed sub-segment.
+            res.died = True
+            P = P_FLOOR
             if _build_profile:
                 res.profile.append(ProfilePoint(
                     md=md, elevation=elev, P=P, T=st_lo.T, h=h,
